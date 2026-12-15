@@ -1,4 +1,5 @@
 """Tests for Ezostylia Discord Bot (with tri-lingual i18n support)."""
+import asyncio
 import hashlib
 import os
 import sys
@@ -6,6 +7,7 @@ import json
 import tempfile
 from datetime import date
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -143,17 +145,35 @@ class TestWelcomeMessage:
 # I18N / CTA tests
 # ---------------------------------------------------------------------------
 class TestI18N:
-    def test_cta_tarot_all_langs(self):
-        for lang in ("pl", "en", "de"):
-            assert "ezostylia.com" in bot.t("cta_tarot", lang)
-
-    def test_cta_runa_all_langs(self):
-        for lang in ("pl", "en", "de"):
-            assert "ezostylia.com" in bot.t("cta_runa", lang)
-
-    def test_cta_medytacja_all_langs(self):
-        for lang in ("pl", "en", "de"):
-            assert "ezostylia.com" in bot.t("cta_medytacja", lang)
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("command", "locale", "lang", "path"), [
+        ("tarot", "pl", "pl", "/tarot-tak-nie"),
+        ("tarot", "en-US", "en", "/en/free-tarot-reading/"),
+        ("tarot", "de", "de", "/de/ki-tarot-kostenlos/"),
+        ("runa", "pl", "pl", "/runy/"),
+        ("runa", "ja", "en", "/en/runes/"),
+        ("runa", "de", "de", "/de/runen/"),
+        ("medytacja", "pl", "pl", "/joga-nidra-piec-zywiolow/"),
+        ("medytacja", "ko", "en", "/en/yoga-nidra/"),
+        ("medytacja", "de", "de", "/de/yoga-nidra/"),
+    ])
+    async def test_result_links(self, command, locale, lang, path):
+        interaction = MagicMock(locale=locale, guild_locale="pl")
+        interaction.user.id = 99999
+        interaction.response.defer = AsyncMock()
+        interaction.followup.send = AsyncMock()
+        with patch.object(bot, "ask_llm", new=AsyncMock(return_value=None)), patch.object(bot, "post_to_twitter", new=AsyncMock()):
+            await getattr(bot, f"cmd_{command}").callback(interaction)
+        button, = interaction.followup.send.await_args.kwargs["view"].children
+        url = urlsplit(button.url)
+        assert button.label == bot.t(f"cta_{command}", lang)
+        assert (url.scheme, url.hostname, url.path) == ("https", "ezostylia.com", path)
+        assert parse_qs(url.query) == {
+            "utm_source": ["discord"],
+            "utm_medium": ["social"],
+            "utm_campaign": ["ezostylia_bot"],
+            "utm_content": [f"{command}_{lang}"],
+        }
 
     def test_t_fallback_to_pl(self):
         # Unknown lang falls back to pl (DEFAULT_LANG)
@@ -202,7 +222,7 @@ class TestLanguagePrefs:
         assert bot.detect_lang_from_locale("de-DE") == "de"
 
     def test_detect_lang_from_locale_unknown(self):
-        assert bot.detect_lang_from_locale("fr") == bot.DEFAULT_LANG
+        assert bot.detect_lang_from_locale("fr") == "en"
 
     def test_detect_lang_from_locale_none(self):
         assert bot.detect_lang_from_locale(None) == bot.DEFAULT_LANG
@@ -224,6 +244,23 @@ class TestLanguagePrefs:
         # Read the prefs file
         data = json.loads(bot.PREFS_PATH.read_text())
         assert data["100"] == "en"
+
+    def test_load_keeps_valid_preferences_beside_invalid_entries(self, monkeypatch, tmp_path):
+        path = tmp_path / "prefs.json"
+        path.write_text('{"100":"de","101":"es","102":[],"invalid":"en"}')
+        monkeypatch.setattr(bot, "PREFS_PATH", path)
+        bot._load_prefs()
+        assert bot._user_lang_prefs == {100: "de"}
+
+    def test_failed_replace_preserves_disk_and_session(self, monkeypatch, tmp_path):
+        path = tmp_path / "prefs.json"
+        path.write_text('{"100":"pl"}')
+        monkeypatch.setattr(bot, "PREFS_PATH", path)
+        with patch("pathlib.Path.replace", side_effect=OSError):
+            assert not bot.set_user_lang(100, "de")
+        assert path.read_text() == '{"100":"pl"}'
+        assert bot.get_user_lang(100) == "de"
+        assert list(tmp_path.iterdir()) == [path]
 
 
 # ---------------------------------------------------------------------------
@@ -339,6 +376,17 @@ class TestAskLLM:
 
         bot.LLM_API_KEY = original
         bot.llm_client = None
+
+    @pytest.mark.asyncio
+    async def test_slow_provider_uses_local_fallback(self, monkeypatch):
+        async def slow(**kwargs):
+            await asyncio.sleep(10)
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create = slow
+        monkeypatch.setattr(bot, "llm_client", mock_client)
+        monkeypatch.setattr(bot, "LLM_TIMEOUT_SECONDS", 0.02)
+        assert await bot.ask_llm("system", "user") is None
 
 
 # ---------------------------------------------------------------------------
@@ -458,6 +506,7 @@ class TestGuildJoin:
     async def test_sends_welcome_in_witaj(self):
         guild = AsyncMock()
         guild.text_channels = []
+        guild.preferred_locale = "pl"
 
         witaj_ch = AsyncMock()
         witaj_ch.name = "witaj"
@@ -474,3 +523,82 @@ class TestGuildJoin:
         await bot.on_guild_join(guild)
 
         witaj_ch.send.assert_called_once_with(bot.WELCOME_MESSAGE)
+
+    @pytest.mark.asyncio
+    async def test_missing_channel_permission_does_not_break_join(self):
+        guild = AsyncMock()
+        guild.text_channels = []
+        response = MagicMock(status=403, reason="Forbidden")
+        guild.create_text_channel.side_effect = bot.discord.Forbidden(response, "Missing Permissions")
+
+        await bot.on_guild_join(guild)
+
+        guild.create_text_channel.assert_awaited_once_with("witaj")
+
+
+@pytest.mark.asyncio
+async def test_ready_waits_for_global_sync_and_recovers_on_resume(monkeypatch):
+    monkeypatch.setattr(bot, "_commands_synced", False)
+    monkeypatch.setattr(bot, "COMMAND_SYNC_DELAYS", (0,))
+    bot._gateway_connected.clear()
+    response = MagicMock(status=503, reason="Unavailable")
+    sync = AsyncMock(side_effect=[bot.discord.HTTPException(response, "Unavailable"), []])
+    monkeypatch.setattr(bot.tree, "sync", sync)
+    try:
+        await bot.on_ready()
+        assert not bot._commands_synced
+
+        await bot.on_resumed()
+        assert bot._commands_synced and bot._gateway_connected.is_set()
+
+        await bot.on_disconnect()
+        assert not bot._gateway_connected.is_set()
+        await bot.on_resumed()
+        assert bot._gateway_connected.is_set()
+        assert sync.await_count == 2
+        assert all(not call.args and not call.kwargs for call in sync.await_args_list)
+    finally:
+        bot._gateway_connected.clear()
+
+
+@pytest.mark.asyncio
+async def test_global_sync_retries_after_server_error(monkeypatch):
+    monkeypatch.setattr(bot, "_commands_synced", False)
+    monkeypatch.setattr(bot, "COMMAND_SYNC_DELAYS", (0, 0))
+    response = MagicMock(status=503, reason="Unavailable")
+    sync = AsyncMock(side_effect=[bot.discord.HTTPException(response, "Unavailable"), []])
+    monkeypatch.setattr(bot.tree, "sync", sync)
+    try:
+        await bot.on_ready()
+        assert bot._commands_synced
+        assert sync.await_count == 2
+    finally:
+        bot._gateway_connected.clear()
+
+
+@pytest.mark.parametrize(("path", "connected", "synced", "status"), [
+    ("/", False, False, 200),
+    ("/ready", False, True, 503),
+    ("/ready", True, False, 503),
+    ("/ready", True, True, 200),
+    ("/other", True, True, 404),
+])
+def test_health_distinguishes_liveness_and_readiness(path, connected, synced, status, monkeypatch):
+    gateway = MagicMock()
+    gateway.is_set.return_value = connected
+    monkeypatch.setattr(bot, "_gateway_connected", gateway)
+    monkeypatch.setattr(bot, "_commands_synced", synced)
+    handler = MagicMock(path=path)
+    bot._Health.do_GET(handler)
+    handler.send_response.assert_called_once_with(status)
+
+
+@pytest.mark.asyncio
+async def test_help_provides_three_localized_links():
+    interaction = MagicMock(locale="en-US", guild_locale="pl")
+    interaction.response.send_message = AsyncMock()
+    await bot.cmd_help.callback(interaction)
+    result = interaction.response.send_message.await_args.kwargs
+    assert result["ephemeral"]
+    assert len(result["view"].children) == 3
+    assert all("/en/" in button.url for button in result["view"].children)

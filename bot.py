@@ -4,10 +4,13 @@ import pathlib
 import random
 import hashlib
 from datetime import date, datetime
-from typing import Literal
 import asyncio
-import threading as _threading_top  # also imported below for health server
+import tempfile
+import threading
 from collections import deque
+from contextlib import suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlencode
 
 import discord
 from discord import app_commands
@@ -20,6 +23,7 @@ DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://integrations.emergentagent.com/llm/v1")
 LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-4o-mini")
+LLM_TIMEOUT_SECONDS = 8
 
 # ---------------------------------------------------------------------------
 # Twitter / X integration
@@ -82,8 +86,6 @@ async def post_to_twitter(text: str) -> None:
 SUPPORTED_LANGS = ("pl", "en", "de")
 DEFAULT_LANG = "pl"
 
-Lang = Literal["pl", "en", "de"]
-
 # ---------------------------------------------------------------------------
 # Per-user language preferences  (user_id -> lang code)
 # Persisted to a JSON file so prefs survive restarts.
@@ -94,24 +96,38 @@ _user_lang_prefs: dict[int, str] = {}
 
 
 def _load_prefs() -> None:
-    global _user_lang_prefs
-    if PREFS_PATH.exists():
-        try:
-            _user_lang_prefs = {int(k): v for k, v in json.loads(PREFS_PATH.read_text()).items()}
-        except Exception:
-            _user_lang_prefs = {}
-
-
-def _save_prefs() -> None:
     try:
-        PREFS_PATH.write_text(json.dumps({str(k): v for k, v in _user_lang_prefs.items()}))
-    except Exception as exc:
-        print(f"[PREFS] save error: {exc}")
+        saved = json.loads(PREFS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(saved, dict):
+        _user_lang_prefs.update({
+            int(user_id): lang for user_id, lang in saved.items()
+            if user_id.isascii() and user_id.isdecimal() and lang in SUPPORTED_LANGS
+        })
 
 
-def set_user_lang(user_id: int, lang: str) -> None:
+def _save_prefs() -> bool:
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=PREFS_PATH.parent, delete=False,
+        ) as temp:
+            temp_path = pathlib.Path(temp.name)
+            json.dump(_user_lang_prefs, temp)
+        temp_path.replace(PREFS_PATH)
+        return True
+    except OSError as exc:
+        print(f"[PREFS] Save failed: {type(exc).__name__}")
+        if temp_path is not None:
+            with suppress(OSError):
+                temp_path.unlink(missing_ok=True)
+        return False
+
+
+def set_user_lang(user_id: int, lang: str) -> bool:
     _user_lang_prefs[user_id] = lang
-    _save_prefs()
+    return _save_prefs()
 
 
 def get_user_lang(user_id: int, guild_locale: str | None = None) -> str:
@@ -123,14 +139,8 @@ def get_user_lang(user_id: int, guild_locale: str | None = None) -> str:
 def detect_lang_from_locale(locale: str | None) -> str:
     if not locale:
         return DEFAULT_LANG
-    code = str(locale).lower().replace("-", "_")
-    if code.startswith("de"):
-        return "de"
-    if code.startswith("en"):
-        return "en"
-    if code.startswith("pl"):
-        return "pl"
-    return DEFAULT_LANG
+    code = str(locale).lower().replace("_", "-").split("-", 1)[0]
+    return code if code in SUPPORTED_LANGS else "en"
 
 
 _load_prefs()
@@ -141,19 +151,19 @@ _load_prefs()
 I18N: dict[str, dict[str, str]] = {
     # CTAs
     "cta_tarot": {
-        "pl": "🔮 Chcesz pełny odczyt? Odkryj więcej na ezostylia.com",
-        "en": "🔮 Want a full reading? Discover more at ezostylia.com",
-        "de": "🔮 Möchtest du ein vollständiges Reading? Entdecke mehr auf ezostylia.com",
+        "pl": "Zadaj pytanie w Tarocie TAK/NIE",
+        "en": "Try a free tarot reading",
+        "de": "Kostenloses KI-Tarot ausprobieren",
     },
     "cta_runa": {
-        "pl": "⚔️ Poznaj pełną moc run na ezostylia.com",
-        "en": "⚔️ Discover the full power of runes at ezostylia.com",
-        "de": "⚔️ Entdecke die volle Kraft der Runen auf ezostylia.com",
+        "pl": "Poznaj znaczenia run",
+        "en": "Explore rune meanings",
+        "de": "Runenbedeutungen entdecken",
     },
     "cta_medytacja": {
-        "pl": "🌙 Więcej medytacji na ezostylia.com",
-        "en": "🌙 More meditations at ezostylia.com",
-        "de": "🌙 Mehr Meditationen auf ezostylia.com",
+        "pl": "Wypróbuj jogę nidrę",
+        "en": "Explore yoga nidra",
+        "de": "Yoga Nidra entdecken",
     },
     # Tarot embed
     "position_label": {"pl": "Pozycja", "en": "Position", "de": "Position"},
@@ -211,6 +221,21 @@ I18N: dict[str, dict[str, str]] = {
         "pl": "❌ Nieznany język. Użyj: `pl`, `en` lub `de`.",
         "en": "❌ Unknown language. Use: `pl`, `en` or `de`.",
         "de": "❌ Unbekannte Sprache. Verwende: `pl`, `en` oder `de`.",
+    },
+    "lang_session_only": {
+        "pl": "Używam wybranego języka do restartu bota. Zapis ustawienia jest chwilowo niedostępny.",
+        "en": "I’ll use your chosen language until the bot restarts. Saving it is temporarily unavailable.",
+        "de": "Ich nutze deine Sprachauswahl bis zum Neustart. Speichern ist vorübergehend nicht möglich.",
+    },
+    "command_error": {
+        "pl": "Wystąpił błąd. Spróbuj za chwilę.",
+        "en": "Something went wrong. Please try again in a moment.",
+        "de": "Ein Fehler ist aufgetreten. Bitte versuche es gleich noch einmal.",
+    },
+    "admin_only": {
+        "pl": "Ta komenda jest dostępna dla administratorów serwera.",
+        "en": "This command is available to server administrators.",
+        "de": "Dieser Befehl steht nur Serveradministratoren zur Verfügung.",
     },
 }
 
@@ -360,27 +385,30 @@ def get_llm_client() -> AsyncOpenAI | None:
         return llm_client
     if not LLM_API_KEY:
         return None
-    llm_client = AsyncOpenAI(api_key=LLM_API_KEY, base_url=LLM_BASE_URL)
+    llm_client = AsyncOpenAI(api_key=LLM_API_KEY, base_url=LLM_BASE_URL, max_retries=0)
     return llm_client
 
 
 async def ask_llm(system_prompt: str, user_prompt: str) -> str | None:
-    client = get_llm_client()
-    if client is None:
-        return None
     try:
-        response = await client.chat.completions.create(
-            model=LLM_MODEL,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            max_tokens=300,
-            temperature=0.8,
+        client = get_llm_client()
+        if client is None:
+            return None
+        response = await asyncio.wait_for(
+            client.chat.completions.create(
+                model=LLM_MODEL,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                max_tokens=300,
+                temperature=0.8,
+            ),
+            timeout=LLM_TIMEOUT_SECONDS,
         )
-        return response.choices[0].message.content
+        return (response.choices[0].message.content or "").strip()[:3000] or None
     except Exception as exc:
-        print(f"[LLM ERROR] {exc}")
+        print(f"[LLM] Using local fallback: {type(exc).__name__}")
         return None
 
 
@@ -511,14 +539,41 @@ intents.guilds = True
 
 bot = discord.Client(intents=intents)
 tree = app_commands.CommandTree(bot)
+_gateway_connected = threading.Event()
+_command_sync_lock = asyncio.Lock()
+_commands_synced = False
+COMMAND_SYNC_DELAYS = (0, 3, 10)
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 def _resolve_lang(interaction: discord.Interaction) -> str:
-    locale = str(interaction.guild_locale) if interaction.guild_locale else None
+    locale = interaction.locale or interaction.guild_locale
     return get_user_lang(interaction.user.id, locale)
+
+
+RESULT_PATHS = {
+    "tarot": {"pl": "/tarot-tak-nie", "en": "/en/free-tarot-reading/", "de": "/de/ki-tarot-kostenlos/"},
+    "runa": {"pl": "/runy/", "en": "/en/runes/", "de": "/de/runen/"},
+    "medytacja": {"pl": "/joga-nidra-piec-zywiolow/", "en": "/en/yoga-nidra/", "de": "/de/yoga-nidra/"},
+}
+
+
+def result_links(lang: str, *commands: str) -> discord.ui.View:
+    view = discord.ui.View()
+    for command in commands:
+        path = RESULT_PATHS[command][lang]
+        query = urlencode({
+            "utm_source": "discord",
+            "utm_medium": "social",
+            "utm_campaign": "ezostylia_bot",
+            "utm_content": f"{command}_{lang}",
+        })
+        view.add_item(discord.ui.Button(
+            label=t(f"cta_{command}", lang), url=f"https://ezostylia.com{path}?{query}",
+        ))
+    return view
 
 
 # ---------------------------------------------------------------------------
@@ -526,26 +581,74 @@ def _resolve_lang(interaction: discord.Interaction) -> str:
 # ---------------------------------------------------------------------------
 @bot.event
 async def on_ready():
-    for guild in bot.guilds:
-        await tree.sync(guild=guild)
+    global _commands_synced
+    _gateway_connected.set()
+    async with _command_sync_lock:
+        if not _commands_synced:
+            for delay in COMMAND_SYNC_DELAYS:
+                if delay:
+                    await asyncio.sleep(delay)
+                if not _gateway_connected.is_set():
+                    return
+                try:
+                    await tree.sync()
+                except discord.HTTPException as exc:
+                    print(f"[DISCORD] Command sync failed: HTTP {exc.status}")
+                    if exc.status != 429 and exc.status < 500:
+                        return
+                else:
+                    _commands_synced = True
+                    break
+            if not _commands_synced:
+                return
     print(f"✅ Ezostylia Bot online as {bot.user} (guilds: {len(bot.guilds)})")
 
 
 @bot.event
-async def on_guild_join(guild: discord.Guild):
-    existing = {ch.name for ch in guild.text_channels}
-    witaj_channel = None
+async def on_disconnect():
+    _gateway_connected.clear()
 
+
+@bot.event
+async def on_resumed():
+    await on_ready()
+
+
+@bot.event
+async def on_guild_join(guild: discord.Guild):
+    existing = {channel.name: channel for channel in guild.text_channels}
     for ch_name in AUTO_CHANNELS:
         if ch_name not in existing:
-            new_ch = await guild.create_text_channel(ch_name)
-            if ch_name == "witaj":
-                witaj_channel = new_ch
-        elif ch_name == "witaj":
-            witaj_channel = discord.utils.get(guild.text_channels, name="witaj")
+            try:
+                existing[ch_name] = await guild.create_text_channel(ch_name)
+            except discord.Forbidden:
+                print("[DISCORD] Cannot create optional channels on this server.")
+                break
+            except discord.HTTPException as exc:
+                print(f"[DISCORD] Could not create {ch_name}: HTTP {exc.status}")
 
-    if witaj_channel:
-        await witaj_channel.send(WELCOME_MESSAGE)
+    if "witaj" in existing:
+        lang = detect_lang_from_locale(guild.preferred_locale)
+        welcome = WELCOME_MESSAGE if lang == "pl" else t("help_body", lang)
+        try:
+            await existing["witaj"].send(welcome)
+        except discord.HTTPException as exc:
+            print(f"[DISCORD] Could not send welcome message: HTTP {exc.status}")
+
+
+@tree.error
+async def on_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    lang = _resolve_lang(interaction)
+    key = "admin_only" if isinstance(error, app_commands.MissingPermissions) else "command_error"
+    if key == "command_error":
+        print(f"[DISCORD] Interaction failed: {type(getattr(error, 'original', error)).__name__}")
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(t(key, lang), ephemeral=True)
+        else:
+            await interaction.response.send_message(t(key, lang), ephemeral=True)
+    except discord.HTTPException as exc:
+        print(f"[DISCORD] Could not send error message: HTTP {exc.status}")
 
 
 # ---------------------------------------------------------------------------
@@ -571,11 +674,11 @@ async def cmd_tarot(interaction: discord.Interaction):
 
     embed = discord.Embed(
         title=f"🃏 {card}",
-        description=f"*{t('position_label', lang)}: {position}*\n\n{ai_text}\n\n{t('cta_tarot', lang)}",
+        description=f"*{t('position_label', lang)}: {position}*\n\n{ai_text}",
         color=0x9B59B6,
     )
     embed.set_footer(text="Ezostylia • ezostylia.com")
-    await interaction.followup.send(embed=embed)
+    await interaction.followup.send(embed=embed, view=result_links(lang, "tarot"))
     # Auto-post to Twitter/X
     _tarot_header = f"\U0001f52e Karta dnia: {card} ({position})\n\n"
     _tarot_footer = "\n\n#tarot #ezoteryka #ezostylia #kartadnia\nezostylia.com"
@@ -604,11 +707,11 @@ async def cmd_runa(interaction: discord.Interaction):
 
     embed = discord.Embed(
         title=f"{symbol} {name}",
-        description=f"*{keywords}*\n\n{ai_text}\n\n{t('cta_runa', lang)}",
+        description=f"*{keywords}*\n\n{ai_text}",
         color=0xE67E22,
     )
     embed.set_footer(text="Ezostylia • ezostylia.com")
-    await interaction.followup.send(embed=embed)
+    await interaction.followup.send(embed=embed, view=result_links(lang, "runa"))
     # Auto-post to Twitter/X
     _runa_header = f"\u2694\ufe0f Runa dnia: {symbol} {name}\n\n"
     _runa_footer = "\n\n#runa #ezoteryka #ezostylia #RunaDnia\nezostylia.com"
@@ -637,11 +740,11 @@ async def cmd_medytacja(interaction: discord.Interaction):
 
     embed = discord.Embed(
         title=t("meditation_title", lang),
-        description=f"{ai_text}\n\n{t('cta_medytacja', lang)}",
+        description=ai_text,
         color=0x2ECC71,
     )
     embed.set_footer(text=f"Ezostylia • {date.today().strftime('%d.%m.%Y')} • ezostylia.com")
-    await interaction.followup.send(embed=embed)
+    await interaction.followup.send(embed=embed, view=result_links(lang, "medytacja"))
 
 
 @tree.command(name="language", description="Change language / Zmień język / Sprache ändern 🌐")
@@ -656,8 +759,8 @@ async def cmd_language(interaction: discord.Interaction, lang: app_commands.Choi
     if code not in SUPPORTED_LANGS:
         await interaction.response.send_message(t("lang_invalid", DEFAULT_LANG), ephemeral=True)
         return
-    set_user_lang(interaction.user.id, code)
-    await interaction.response.send_message(t("lang_set", code), ephemeral=True)
+    key = "lang_set" if set_user_lang(interaction.user.id, code) else "lang_session_only"
+    await interaction.response.send_message(t(key, code), ephemeral=True)
 
 
 @tree.command(name="help", description="List commands / Lista komend 📖")
@@ -669,25 +772,33 @@ async def cmd_help(interaction: discord.Interaction):
         color=0x3498DB,
     )
     embed.set_footer(text=t("help_footer", lang))
-    await interaction.response.send_message(embed=embed)
+    await interaction.response.send_message(embed=embed, view=result_links(lang, *RESULT_PATHS), ephemeral=True)
 
 
 # ---------------------------------------------------------------------------
 # Health-check HTTP server (required by Render.com free web service)
 # ---------------------------------------------------------------------------
-import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
-
 class _Health(BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200)
+        path = self.path.partition("?")[0]
+        if path == "/":
+            status, body = 200, b"OK\n"
+        elif path == "/ready":
+            ready = _gateway_connected.is_set() and _commands_synced
+            status, body = (200, b"READY\n") if ready else (503, b"NOT READY\n")
+        else:
+            status, body = 404, b"NOT FOUND\n"
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(b"OK")
+        self.wfile.write(body)
     def log_message(self, *a): pass
 
 def _start_health_server():
     port = int(os.environ.get("PORT", 10000))
-    HTTPServer(("0.0.0.0", port), _Health).serve_forever()
+    ThreadingHTTPServer(("0.0.0.0", port), _Health).serve_forever()
 
 # ---------------------------------------------------------------------------
 # Run
@@ -697,6 +808,8 @@ def _start_health_server():
 # Twitter admin commands
 # ---------------------------------------------------------------------------
 @tree.command(name="twitter_wlacz", description="[ADMIN] Wlacz auto-postowanie na Twitter/X")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def cmd_twitter_on(interaction: discord.Interaction):
     global _twitter_enabled
@@ -708,6 +821,8 @@ async def cmd_twitter_on(interaction: discord.Interaction):
 
 
 @tree.command(name="twitter_wylacz", description="[ADMIN] Wylacz auto-postowanie na Twitter/X")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def cmd_twitter_off(interaction: discord.Interaction):
     global _twitter_enabled

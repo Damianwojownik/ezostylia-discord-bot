@@ -19,7 +19,7 @@ Bot Discord dla społeczności Ezostylia — losuje karty tarota i runy z interp
 | `/runa` | Losuj runę Elder Futhark z AI znaczeniem |
 | `/medytacja` | Dzienny prompt medytacyjny |
 | `/language` | Zmień język bota (pl/en/de) |
-| `/help` | Lista komend |
+| `/help` | Prywatna lista komend oraz przyciski do publicznych narzędzi Ezostylii |
 
 ## 🔧 Konfiguracja
 
@@ -57,6 +57,15 @@ python bot.py
 - **Fallback offline** — działa nawet bez klucza API
 - **Auto-setup kanałów** — tworzy kanały tematyczne przy dołączeniu do serwera
 - **CTA do ezostylia.com** — każda odpowiedź kieruje na stronę
+
+## Status i język
+
+- Komendy rejestrują się globalnie po połączeniu bota z Discordem. Przy dodawaniu bota do serwera wybierz zakresy `bot` i `applications.commands`. Uprawnienie `Manage Channels` jest potrzebne jedynie do automatycznego zakładania kanałów.
+- Bot najpierw sprawdza wybór z `/language`, a potem język interfejsu Discord. Dla pozostałych języków używa angielskiego. Preferencje są zapisywane do pliku `PREFS_PATH`. Jeśli hosting wymienia system plików przy wdrożeniu, zapisy przetrwają wdrożenie tylko wtedy, gdy ścieżka wskazuje trwały wolumen.
+- Bez klucza AI lub przy błędzie usługi bot korzysta z lokalnej treści. Po maksymalnie ośmiu sekundach oczekiwania na usługę AI przechodzi na lokalną odpowiedź.
+- `/` potwierdza, że proces HTTP działa. `/ready` zwraca `READY` dopiero po połączeniu z Discordem i udanej synchronizacji komend. Workflow na GitHubie sprawdza `/ready`. Na darmowym Renderze usługa może się uśpić, a wznowienie nie musi nastąpić natychmiast.
+
+Lokalne testy `python -m pip install -r requirements.txt pytest pytest-asyncio` i `python -m pytest -q`.
 
 ## ⚔️ Ezostylia
 Odkryj więcej na [ezostylia.com](https://ezostylia.com)
