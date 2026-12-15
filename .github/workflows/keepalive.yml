@@ -12,16 +12,15 @@ jobs:
     steps:
       - name: Ping bot (wake Render free instance)
         run: |
-          URL="https://ezostylia-discord-bot.onrender.com/"
+          URL="https://ezostylia-discord-bot.onrender.com/ready"
           # Render free usypia usługę po 15 min; pierwsze żądanie budzi ją (do ok. 60 s)
-          for i in 1 2 3 4; do
-            CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 75 "$URL" || true)
-            echo "Próba $i: HTTP $CODE"
-            if [ "$CODE" = "200" ]; then
-              echo "Bot is alive!"
+          for i in 1 2 3; do
+            if STATUS=$(curl --fail --silent --show-error --max-time 75 "$URL") && [ "$STATUS" = "READY" ]; then
+              echo "Bot jest połączony z Discordem, a komendy są zsynchronizowane."
               exit 0
             fi
-            sleep 20
+            echo "Próba $i: bot nie jest jeszcze gotowy."
+            if [ "$i" -lt 3 ]; then sleep 15; fi
           done
-          echo "Bot nie odpowiada po 4 próbach"
+          echo "Bot nie osiągnął gotowości po 3 próbach"
           exit 1
