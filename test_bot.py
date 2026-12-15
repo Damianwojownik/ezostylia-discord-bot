@@ -6,6 +6,7 @@ import json
 import tempfile
 from datetime import date
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -143,17 +144,35 @@ class TestWelcomeMessage:
 # I18N / CTA tests
 # ---------------------------------------------------------------------------
 class TestI18N:
-    def test_cta_tarot_all_langs(self):
-        for lang in ("pl", "en", "de"):
-            assert "ezostylia.com" in bot.t("cta_tarot", lang)
-
-    def test_cta_runa_all_langs(self):
-        for lang in ("pl", "en", "de"):
-            assert "ezostylia.com" in bot.t("cta_runa", lang)
-
-    def test_cta_medytacja_all_langs(self):
-        for lang in ("pl", "en", "de"):
-            assert "ezostylia.com" in bot.t("cta_medytacja", lang)
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("command", "locale", "lang", "path"), [
+        ("tarot", "pl", "pl", "/tarot-tak-nie"),
+        ("tarot", "en-US", "en", "/en/free-tarot-reading/"),
+        ("tarot", "de", "de", "/de/ki-tarot-kostenlos/"),
+        ("runa", "pl", "pl", "/runy/"),
+        ("runa", "ja", "en", "/en/runes/"),
+        ("runa", "de", "de", "/de/runen/"),
+        ("medytacja", "pl", "pl", "/joga-nidra-piec-zywiolow/"),
+        ("medytacja", "ko", "en", "/en/yoga-nidra/"),
+        ("medytacja", "de", "de", "/de/yoga-nidra/"),
+    ])
+    async def test_result_links(self, command, locale, lang, path):
+        interaction = MagicMock(locale=locale, guild_locale="pl")
+        interaction.user.id = 99999
+        interaction.response.defer = AsyncMock()
+        interaction.followup.send = AsyncMock()
+        with patch.object(bot, "ask_llm", new=AsyncMock(return_value=None)), patch.object(bot, "post_to_twitter", new=AsyncMock()):
+            await getattr(bot, f"cmd_{command}").callback(interaction)
+        button, = interaction.followup.send.await_args.kwargs["view"].children
+        url = urlsplit(button.url)
+        assert button.label == bot.t(f"cta_{command}", lang)
+        assert (url.scheme, url.hostname, url.path) == ("https", "ezostylia.com", path)
+        assert parse_qs(url.query) == {
+            "utm_source": ["discord"],
+            "utm_medium": ["social"],
+            "utm_campaign": ["ezostylia_bot"],
+            "utm_content": [f"{command}_{lang}"],
+        }
 
     def test_t_fallback_to_pl(self):
         # Unknown lang falls back to pl (DEFAULT_LANG)
@@ -202,7 +221,7 @@ class TestLanguagePrefs:
         assert bot.detect_lang_from_locale("de-DE") == "de"
 
     def test_detect_lang_from_locale_unknown(self):
-        assert bot.detect_lang_from_locale("fr") == bot.DEFAULT_LANG
+        assert bot.detect_lang_from_locale("fr") == "en"
 
     def test_detect_lang_from_locale_none(self):
         assert bot.detect_lang_from_locale(None) == bot.DEFAULT_LANG

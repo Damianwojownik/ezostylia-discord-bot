@@ -8,6 +8,7 @@ from typing import Literal
 import asyncio
 import threading as _threading_top  # also imported below for health server
 from collections import deque
+from urllib.parse import urlencode
 
 import discord
 from discord import app_commands
@@ -123,14 +124,8 @@ def get_user_lang(user_id: int, guild_locale: str | None = None) -> str:
 def detect_lang_from_locale(locale: str | None) -> str:
     if not locale:
         return DEFAULT_LANG
-    code = str(locale).lower().replace("-", "_")
-    if code.startswith("de"):
-        return "de"
-    if code.startswith("en"):
-        return "en"
-    if code.startswith("pl"):
-        return "pl"
-    return DEFAULT_LANG
+    code = str(locale).lower().replace("_", "-").split("-", 1)[0]
+    return code if code in SUPPORTED_LANGS else "en"
 
 
 _load_prefs()
@@ -141,19 +136,19 @@ _load_prefs()
 I18N: dict[str, dict[str, str]] = {
     # CTAs
     "cta_tarot": {
-        "pl": "🔮 Chcesz pełny odczyt? Odkryj więcej na ezostylia.com",
-        "en": "🔮 Want a full reading? Discover more at ezostylia.com",
-        "de": "🔮 Möchtest du ein vollständiges Reading? Entdecke mehr auf ezostylia.com",
+        "pl": "Zadaj pytanie w Tarocie TAK/NIE",
+        "en": "Try a free tarot reading",
+        "de": "Kostenloses KI-Tarot ausprobieren",
     },
     "cta_runa": {
-        "pl": "⚔️ Poznaj pełną moc run na ezostylia.com",
-        "en": "⚔️ Discover the full power of runes at ezostylia.com",
-        "de": "⚔️ Entdecke die volle Kraft der Runen auf ezostylia.com",
+        "pl": "Poznaj znaczenia run",
+        "en": "Explore rune meanings",
+        "de": "Runenbedeutungen entdecken",
     },
     "cta_medytacja": {
-        "pl": "🌙 Więcej medytacji na ezostylia.com",
-        "en": "🌙 More meditations at ezostylia.com",
-        "de": "🌙 Mehr Meditationen auf ezostylia.com",
+        "pl": "Wypróbuj jogę nidrę",
+        "en": "Explore yoga nidra",
+        "de": "Yoga Nidra entdecken",
     },
     # Tarot embed
     "position_label": {"pl": "Pozycja", "en": "Position", "de": "Position"},
@@ -517,8 +512,28 @@ tree = app_commands.CommandTree(bot)
 # Helpers
 # ---------------------------------------------------------------------------
 def _resolve_lang(interaction: discord.Interaction) -> str:
-    locale = str(interaction.guild_locale) if interaction.guild_locale else None
+    locale = interaction.locale or interaction.guild_locale
     return get_user_lang(interaction.user.id, locale)
+
+
+RESULT_PATHS = {
+    "tarot": {"pl": "/tarot-tak-nie", "en": "/en/free-tarot-reading/", "de": "/de/ki-tarot-kostenlos/"},
+    "runa": {"pl": "/runy/", "en": "/en/runes/", "de": "/de/runen/"},
+    "medytacja": {"pl": "/joga-nidra-piec-zywiolow/", "en": "/en/yoga-nidra/", "de": "/de/yoga-nidra/"},
+}
+
+
+def result_link(command: str, lang: str) -> discord.ui.View:
+    path = RESULT_PATHS[command][lang]
+    query = urlencode({
+        "utm_source": "discord",
+        "utm_medium": "social",
+        "utm_campaign": "ezostylia_bot",
+        "utm_content": f"{command}_{lang}",
+    })
+    view = discord.ui.View()
+    view.add_item(discord.ui.Button(label=t(f"cta_{command}", lang), url=f"https://ezostylia.com{path}?{query}"))
+    return view
 
 
 # ---------------------------------------------------------------------------
@@ -571,11 +586,11 @@ async def cmd_tarot(interaction: discord.Interaction):
 
     embed = discord.Embed(
         title=f"🃏 {card}",
-        description=f"*{t('position_label', lang)}: {position}*\n\n{ai_text}\n\n{t('cta_tarot', lang)}",
+        description=f"*{t('position_label', lang)}: {position}*\n\n{ai_text}",
         color=0x9B59B6,
     )
     embed.set_footer(text="Ezostylia • ezostylia.com")
-    await interaction.followup.send(embed=embed)
+    await interaction.followup.send(embed=embed, view=result_link("tarot", lang))
     # Auto-post to Twitter/X
     _tarot_header = f"\U0001f52e Karta dnia: {card} ({position})\n\n"
     _tarot_footer = "\n\n#tarot #ezoteryka #ezostylia #kartadnia\nezostylia.com"
@@ -604,11 +619,11 @@ async def cmd_runa(interaction: discord.Interaction):
 
     embed = discord.Embed(
         title=f"{symbol} {name}",
-        description=f"*{keywords}*\n\n{ai_text}\n\n{t('cta_runa', lang)}",
+        description=f"*{keywords}*\n\n{ai_text}",
         color=0xE67E22,
     )
     embed.set_footer(text="Ezostylia • ezostylia.com")
-    await interaction.followup.send(embed=embed)
+    await interaction.followup.send(embed=embed, view=result_link("runa", lang))
     # Auto-post to Twitter/X
     _runa_header = f"\u2694\ufe0f Runa dnia: {symbol} {name}\n\n"
     _runa_footer = "\n\n#runa #ezoteryka #ezostylia #RunaDnia\nezostylia.com"
@@ -637,11 +652,11 @@ async def cmd_medytacja(interaction: discord.Interaction):
 
     embed = discord.Embed(
         title=t("meditation_title", lang),
-        description=f"{ai_text}\n\n{t('cta_medytacja', lang)}",
+        description=ai_text,
         color=0x2ECC71,
     )
     embed.set_footer(text=f"Ezostylia • {date.today().strftime('%d.%m.%Y')} • ezostylia.com")
-    await interaction.followup.send(embed=embed)
+    await interaction.followup.send(embed=embed, view=result_link("medytacja", lang))
 
 
 @tree.command(name="language", description="Change language / Zmień język / Sprache ändern 🌐")
